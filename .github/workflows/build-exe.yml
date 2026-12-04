@@ -6,6 +6,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -16,6 +19,21 @@ jobs:
           node-version: 20
       - run: npm install
       - run: npm run dist:win
+      - id: tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            "tag=$env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
+          } else {
+            "tag=v" + (Get-Content package.json | ConvertFrom-Json).version >> $env:GITHUB_OUTPUT
+          }
+      - name: Attach exe to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Mi-Anim ${{ steps.tag.outputs.tag }}
+          files: dist/*.exe
+          generate_release_notes: true
       - uses: actions/upload-artifact@v4
         with:
           name: Mi-Anim-exe
