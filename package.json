@@ -1,0 +1,41 @@
+{
+  "name": "mi-anim",
+  "version": "0.1.0",
+  "description": "A fast cutout animation studio: puppets, voices, lip sync",
+  "main": "electron/main.js",
+  "license": "MIT",
+  "scripts": {
+    "build": "esbuild src/main.js --bundle --outfile=dist/app.js",
+    "start": "npm run build && electron .",
+    "dist:win": "npm run build && electron-builder --win",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.0"
+  },
+  "build": {
+    "appId": "com.mupui.mianim",
+    "productName": "Mi-Anim",
+    "files": [
+      "dist/**",
+      "src/index.html",
+      "src/style.css",
+      "electron/**"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "artifactName": "Mi-Anim-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "Mi-Anim-Portable-${version}.exe"
+    }
+  }
+}
