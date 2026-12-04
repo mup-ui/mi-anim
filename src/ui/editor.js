@@ -49,7 +49,7 @@ export function initEditor(app) {
   const TOOLS = [
     ['brush', 'Brush'], ['eraser', 'Eraser'], ['fill', 'Fill bucket'],
     ['line', 'Line'], ['rect', 'Rect'], ['ellipse', 'Ellipse'],
-    ['picker', 'Pick color'], ['pivot', 'Set pivot']
+    ['text', 'Text'], ['picker', 'Pick color'], ['pivot', 'Set pivot']
   ];
 
   function buildTools() {
@@ -85,6 +85,12 @@ export function initEditor(app) {
     gc.addEventListener('change', () => { st.globalFill = gc.checked; });
     gfill.prepend(gc);
     toolsBar.append(gfill);
+    if (st.tool === 'text') {
+      const inp = el('input', { id: 'ed-text-input', type: 'text', value: st.text, placeholder: 'type text, then click the canvas' });
+      inp.addEventListener('input', () => { st.text = inp.value; });
+      inp.addEventListener('keydown', (e) => e.stopPropagation());
+      toolsBar.append(inp);
+    }
   }
 
   const markPals = () => {
@@ -134,6 +140,18 @@ export function initEditor(app) {
       if (!st.snapWithoutPivot) st.snapWithoutPivot = ctx.getImageData(0, 0, cv.width, cv.height);
       status.textContent = `pivot: ${x}, ${y}`;
       drawPivotPreview();
+      return;
+    }
+    if (st.tool === 'text') {
+      if (!st.text) { status.textContent = 'type the text in the box first'; return; }
+      pushUndo();
+      ctx.save();
+      ctx.fillStyle = st.color;
+      ctx.font = `700 ${Math.max(10, st.size * 2)}px Tahoma, Verdana, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(st.text, x, y);
+      ctx.restore();
       return;
     }
     if (st.tool === 'fill') {
@@ -259,7 +277,7 @@ export function initEditor(app) {
     const src = app.bitmaps.get(libId);
     st = {
       part, frameIdx, libId, entry,
-      tool: 'brush', color: '#000000', size: 8, tol: 32, globalFill: false,
+      tool: 'brush', color: '#000000', size: 8, tol: 32, globalFill: false, text: '',
       undo: [], pivot: { ...part.pivot }, onDone, snapWithoutPivot: null
     };
     cv.width = entry.w;

@@ -1,29 +1,34 @@
-import { worldMatrices, partValueAt, setPartKey } from '../core/state.js';
+import { worldMatrices, partValueAt, setPartKey, cameraValueAt } from '../core/state.js';
 import { M, clamp, toDeg } from '../core/util.js';
-import { selectionGeom, camTransform, buildAlphaMask } from '../core/render.js';
+import { selectionGeom, totalTransform, buildAlphaMask, DEFAULT_VIEW } from '../core/render.js';
 
 export function initStage(app) {
   const overlay = app.overlay;
   let drag = null;
 
+  const stageW = () => app.project.stageW || 1280;
+  const stageH = () => app.project.stageH || 720;
+
   const canvasPt = (e) => {
     const rect = overlay.getBoundingClientRect();
     return [
-      (e.clientX - rect.left) * (app.project.stageW / rect.width),
-      (e.clientY - rect.top) * (app.project.stageH / rect.height)
+      (e.clientX - rect.left) * (stageW() / rect.width),
+      (e.clientY - rect.top) * (stageH() / rect.height)
     ];
   };
+
   const screenToStage = (X, Y) => {
-    const { cx, cy, zoom } = camTransform(app.project, app.playhead);
-    return [cx + (X - app.project.stageW / 2) / zoom, cy + (Y - app.project.stageH / 2) / zoom];
+    const { cx, cy, zoom } = totalTransform(app.scene(), app.playhead, app.view);
+    return [cx + (X - stageW() / 2) / zoom, cy + (Y - stageH() / 2) / zoom];
   };
 
   function hitPart(X, Y) {
     const [sx, sy] = screenToStage(X, Y);
     const f = app.playhead;
-    const worlds = worldMatrices(app.project.parts, f);
-    for (let i = app.project.parts.length - 1; i >= 0; i--) {
-      const p = app.project.parts[i];
+    const scene = app.scene();
+    const worlds = worldMatrices(scene.parts, f);
+    for (let i = scene.parts.length - 1; i >= 0; i--) {
+      const p = scene.parts[i];
       if (!p.visible || p.lock || !p.images.length) continue;
       const w = worlds.get(p.id);
       const inv = M.invert(w);
@@ -41,7 +46,7 @@ export function initStage(app) {
   }
 
   function writeCam(prop, v) {
-    const cam = app.project.camera;
+    const cam = app.scene().camera;
     if (app.autokey || app.recMotion) setPartKey(cam, prop, Math.round(app.playhead), v);
     else cam[prop] = v;
   }
@@ -57,8 +62,28 @@ export function initStage(app) {
     const [X, Y] = canvasPt(e);
     const f = app.playhead;
 
+    if (app.tool === 'hand') {
+      drag = { mode: 'pan', X, Y, panX0: app.view.panX, panY0: app.view.panY };
+      return;
+    }
+
+    if (app.tool === 'camera') {
+      const cam = app.scene().camera;
+      const { zoom } = totalTransform(app.scene(), f, app.view);
+      drag = { mode: 'cam', X, Y, cx0: cameraValueAt(cam, 'x', f), cy0: cameraValueAt(cam, 'y', f), zoom };
+      return;
+    }
+
+    if (app.tool === 'text') {
+      const [sx, sy] = screenToStage(X, Y);
+      app.insertText([sx, sy]);
+      app.setTool('select');
+      return;
+    }
+
+    const scene = app.scene();
     if (app.selection && app.selection.type === 'part') {
-      const g = selectionGeom(app.project, f, app.selection);
+      const g = selectionGeom(scene, app.project.lib, f, app.selection, null, app.view);
       if (g) {
         const near = (pt) => Math.hypot(pt[0] - X, pt[1] - Y) < 12;
         if (near(g.rot)) {
@@ -81,21 +106,14 @@ export function initStage(app) {
       }
     }
 
-    if (app.selection && app.selection.type === 'camera') {
-      const { cx, cy, zoom } = camTransform(app.project, f);
-      const [sx, sy] = screenToStage(X, Y);
-      drag = { mode: 'cam', X, Y, cx0: cx, cy0: cy, zoom, S0: [sx, sy] };
-      return;
-    }
-
     const p = hitPart(X, Y);
     if (p) {
       app.select({ type: 'part', id: p.id });
-      const worlds = worldMatrices(app.project.parts, f);
-      const g = selectionGeom(app.project, f, app.selection, worlds);
+      const worlds = worldMatrices(scene.parts, f);
+      const g = selectionGeom(scene, app.project.lib, f, app.selection, worlds, app.view);
       let pw = M.id();
       if (p.parent) {
-        const parent = app.project.parts.find(q => q.id === p.parent);
+        const parent = scene.parts.find(q => q.id === p.parent);
         if (parent) pw = worlds.get(parent.id);
       }
       const det = pw.a * pw.d - pw.b * pw.c;
@@ -117,7 +135,11 @@ export function initStage(app) {
   overlay.addEventListener('pointermove', (e) => {
     if (!drag) return;
     const [X, Y] = canvasPt(e);
-    if (drag.mode === 'move') {
+    if (drag.mode === 'pan') {
+      const zoom = totalTransform(app.scene(), app.playhead, DEFAULT_VIEW).zoom;
+      app.view.panX = drag.panX0 - (X - drag.X) / zoom;
+      app.view.panY = drag.panY0 - (Y - drag.Y) / zoom;
+    } else if (drag.mode === 'move') {
       const [sx1, sy1] = screenToStage(X, Y);
       const dx = sx1 - drag.S0[0], dy = sy1 - drag.S0[1];
       const tx = drag.pivW[0] + dx, ty = drag.pivW[1] + dy;
@@ -149,6 +171,10 @@ export function initStage(app) {
 
   overlay.addEventListener('pointerup', () => {
     if (!drag) return;
+    if (drag.mode === 'pan') {
+      drag = null;
+      return;
+    }
     if (drag.mode === 'cam') {
       app.commit('move camera');
     } else if (app.recMotion) {
@@ -161,17 +187,41 @@ export function initStage(app) {
     drag = null;
   });
 
+  overlay.addEventListener('dblclick', (e) => {
+    if (app.tool !== 'select') return;
+    const [X, Y] = canvasPt(e);
+    const p = hitPart(X, Y);
+    if (p) app.openEditor(p, Math.round(app.currentFrame(p, 'frame')));
+  });
+
   overlay.addEventListener('wheel', (e) => {
     e.preventDefault();
     const [X, Y] = canvasPt(e);
+    const scene = app.scene();
     const f = app.playhead;
-    const { zoom } = camTransform(app.project, f);
-    const z1 = clamp(zoom * Math.exp(-e.deltaY * 0.0012), 0.2, 5);
-    const [sx, sy] = screenToStage(X, Y);
-    writeCam('zoom', z1);
-    writeCam('x', sx - (X - app.project.stageW / 2) / z1);
-    writeCam('y', sy - (Y - app.project.stageH / 2) / z1);
-    if (app.autokey) app.commit('zoom camera');
-    else app.requestRender();
+    if (app.tool === 'camera') {
+      const z0 = app.view.zoom;
+      const camZoom = scene.camera.zoom;
+      const z1 = clamp(camZoom * Math.exp(-e.deltaY * 0.0012), 0.2, 5);
+      const [sx, sy] = screenToStage(X, Y);
+      writeCam('zoom', z1);
+      writeCam('x', sx - (X - stageW() / 2) / (z1 * z0));
+      writeCam('y', sy - (Y - stageH() / 2) / (z1 * z0));
+      if (app.autokey) app.commit('zoom camera');
+      else app.requestRender();
+      return;
+    }
+    const t = totalTransform(scene, f, app.view);
+    const z1 = clamp(t.zoom * Math.exp(-e.deltaY * 0.0012), 0.1, 8);
+    const k = z1 / t.zoom;
+    app.view.zoom *= k;
+    app.view.panX += (X - stageW() / 2) * (1 / t.zoom - 1 / z1);
+    app.view.panY += (Y - stageH() / 2) * (1 / t.zoom - 1 / z1);
+    app.requestRender();
   }, { passive: false });
+
+  app.resetView = () => {
+    app.view = { zoom: 1, panX: 0, panY: 0 };
+    app.requestRender();
+  };
 }

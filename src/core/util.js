@@ -127,3 +127,26 @@ export async function bitmapFromDataURL(url) {
   const blob = await r.blob();
   return createImageBitmap(blob);
 }
+
+export function textPrompt(title, value = '') {
+  return new Promise((resolve) => {
+    const overlay = el('div', { class: 'modal', style: 'z-index:700' });
+    const box = el('div', {
+      style: 'background:var(--panel);border:2px outset #f2f0ec;padding:14px;display:flex;flex-direction:column;gap:8px;min-width:300px'
+    });
+    const inp = el('input', { type: 'text', value });
+    const done = (ok) => { overlay.remove(); resolve(ok ? inp.value.trim() : null); };
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') done(true);
+      if (e.key === 'Escape') done(false);
+      e.stopPropagation();
+    });
+    box.append(el('div', {}, title), inp, el('div', { style: 'display:flex;gap:6px;justify-content:flex-end' },
+      el('button', { onclick: () => done(true) }, 'OK'),
+      el('button', { onclick: () => done(false) }, 'Cancel')));
+    overlay.append(box);
+    document.body.append(overlay);
+    inp.focus();
+    inp.select();
+  });
+}

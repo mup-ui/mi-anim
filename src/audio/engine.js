@@ -101,23 +101,23 @@ export class Engine {
     }
   }
 
-  play(project, fromFrame, onEnd) {
+  play(project, scene, fromFrame, onEnd) {
     this.stop();
     const fps = project.fps;
     const t0 = this.ctx.currentTime + 0.08;
     const sec = (f) => f / fps;
-    for (const clip of project.audio) {
+    for (const clip of scene.audio) {
       const entry = project.lib.audio[clip.src];
       if (!entry) continue;
       const dur = clipDuration(clip, project.lib);
       const endF = clip.start + dur * fps;
-      if (endF <= fromFrame || clip.start >= project.frames) continue;
+      if (endF <= fromFrame || clip.start >= scene.frames) continue;
       const src = this.ctx.createBufferSource();
       src.buffer = this.audioBuffer(clip.src, entry);
       src.playbackRate.value = clip.fx.speed || 1;
       const when = t0 + Math.max(0, sec(clip.start) - sec(fromFrame));
       const offset = Math.max(0, sec(fromFrame) - sec(clip.start)) * (clip.fx.speed || 1);
-      const playSec = Math.min(endF, project.frames + 1) - Math.max(clip.start, fromFrame);
+      const playSec = Math.min(endF, scene.frames + 1) - Math.max(clip.start, fromFrame);
       if (playSec <= 0) continue;
       src.start(when, offset, playSec / (clip.fx.speed || 1));
       this.nodes.push({ src });

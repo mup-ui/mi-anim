@@ -153,7 +153,7 @@ function legBitmap(pants) {
   });
 }
 
-export function addDefaultPuppet(project, name = 'Kid', opts = {}) {
+export function addDefaultPuppet(project, scene, name = 'Kid', opts = {}) {
   const skin = opts.skin || '#ffd9a0';
   const shirt = opts.shirt || '#cf2f3c';
   const pants = opts.pants || '#2b4a8f';
@@ -177,7 +177,7 @@ export function addDefaultPuppet(project, name = 'Kid', opts = {}) {
 
   const mk = (o) => {
     const p = makePart(o);
-    project.parts.push(p);
+    scene.parts.push(p);
     return p;
   };
 
@@ -198,10 +198,10 @@ export function addDefaultPuppet(project, name = 'Kid', opts = {}) {
   return { root: body, parts: [body, legL, legR, head, armL, armR, hat, eyes, mouth], mouth };
 }
 
-export function duplicateSubtree(project, rootId, rename) {
-  const subs = [project.parts.find(p => p.id === rootId)];
+export function duplicateSubtree(scene, rootId, rename) {
+  const subs = [scene.parts.find(p => p.id === rootId)];
   const walk = (id) => {
-    for (const p of project.parts) {
+    for (const p of scene.parts) {
       if (p.parent === id) { subs.push(p); walk(p.id); }
     }
   };
@@ -216,6 +216,6 @@ export function duplicateSubtree(project, rootId, rename) {
     y: p.y + 20,
     name: rename(p.name)
   }));
-  project.parts.push(...clones);
+  scene.parts.push(...clones);
   return clones;
 }

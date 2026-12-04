@@ -1,116 +1,15 @@
-import { el, clamp } from '../core/util.js';
-import { makePart, setPartKey, partValueAt, cameraValueAt, getDescendants, VISEME_NAMES } from '../core/state.js';
-import { addDefaultPuppet, duplicateSubtree } from '../core/puppet.js';
+import { el, clamp, textPrompt } from '../core/util.js';
+import { makePart, setPartKey, partValueAt, cameraValueAt, getDescendants, getScene, VISEME_NAMES } from '../core/state.js';
 import { analyzeVisemes } from '../audio/lipsync.js';
 
 export function initPanels(app) {
-  const toolbar = document.getElementById('toolbar');
   const props = document.getElementById('props');
-
-  const btn = (label, onclick, title) => {
-    const b = el('button', { onclick, title }, label);
-    toolbar.append(b);
-    return b;
-  };
-
-  btn('+ Puppet', () => {
-    const n = app.project.parts.filter(p => p.name.includes('body')).length + 1;
-    app.saveBefore();
-    const puppet = addDefaultPuppet(app.project, 'Kid ' + n, {
-      shirt: ['#cf2f3c', '#2f9e44', '#e8b23a', '#8b5cf6', '#f97316'][n % 5],
-      hat: ['#3f6fd1', '#1c7c54', '#b91c1c', '#0e7490', '#7c3aed'][n % 5],
-      x: 400 + (n % 3) * 240
-    });
-    app.select({ type: 'part', id: puppet.root.id });
-    app.commit('add puppet');
-  }, 'Add a ready-made paper doll');
-  btn('+ New part', () => {
-    app.saveBefore();
-    const c = document.createElement('canvas');
-    c.width = 256; c.height = 256;
-    const id = app.addLibImage('part', c);
-    const p = makePart({ name: 'part', images: [id], x: 640, y: 360, pivot: { x: 128, y: 128 } });
-    app.project.parts.push(p);
-    app.invalidateBitmap(id);
-    app.select({ type: 'part', id: p.id });
-    app.commit('new part');
-    app.openEditor(p, 0);
-  }, 'Draw a new piece');
-  btn('+ Image part', () => {
-    const inp = document.createElement('input');
-    inp.type = 'file';
-    inp.accept = 'image/*';
-    inp.onchange = async () => {
-      const file = inp.files[0];
-      if (!file) return;
-      let bmp = await createImageBitmap(file);
-      if (bmp.width > 1024) {
-        const s = 1024 / bmp.width;
-        const c = document.createElement('canvas');
-        c.width = Math.round(bmp.width * s);
-        c.height = Math.round(bmp.height * s);
-        c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-        bmp = c;
-      }
-      app.saveBefore();
-      const id = app.addLibImage(file.name.replace(/\.[^.]+$/, ''), bmp);
-      const p = makePart({ name: file.name.replace(/\.[^.]+$/, ''), images: [id], pivot: { x: bmp.width / 2, y: bmp.height / 2 } });
-      app.project.parts.push(p);
-      app.invalidateBitmap(id);
-      app.select({ type: 'part', id: p.id });
-      app.commit('add image part');
-    };
-    inp.click();
-  }, 'Bring in a drawing or photo as a piece');
-  btn('Camera', () => { app.select({ type: 'camera' }); }, 'Select the scene camera, then drag the stage to pan, wheel to zoom');
-  btn('Webcam', () => app.openWebcam(), 'Take a picture with the webcam');
-  const bgColor = el('input', { type: 'color', value: app.project.bg.color, title: 'Background color' });
-  bgColor.addEventListener('input', () => {
-    app.project.bg.color = bgColor.value;
-    app.project.bg.image = null;
-    app.requestRender();
-  });
-  bgColor.addEventListener('change', () => app.commit('background color'));
-  const bgImage = el('button', { onclick: () => {
-    const inp = document.createElement('input');
-    inp.type = 'file';
-    inp.accept = 'image/*';
-    inp.onchange = async () => {
-      const file = inp.files[0];
-      if (!file) return;
-      let bmp = await createImageBitmap(file);
-      if (bmp.width > 2048) {
-        const s = 2048 / bmp.width;
-        const c = document.createElement('canvas');
-        c.width = 2048;
-        c.height = Math.round(bmp.height * s);
-        c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-        bmp = c;
-      }
-      app.saveBefore();
-      const id = app.addLibImage('background', bmp);
-      app.project.bg.image = id;
-      app.invalidateBitmap(id);
-      app.commit('background image');
-    };
-    inp.click();
-  } }, 'Background image');
-  const bgWrap = el('div', { class: 'row' }, bgColor, bgImage);
-  bgWrap.style.marginTop = '10px';
-  toolbar.append(bgWrap);
-  const recBtn = el('button', { id: 'btn-record', onclick: () => app.toggleRecord() }, 'Record mic');
-  recBtn.style.fontWeight = '700';
-  toolbar.append(recBtn);
-  const monBtn = el('button', { onclick: () => app.toggleMonitor() }, 'Monitor: OFF');
-  monBtn.title = 'Hear your voice with effects while recording';
-  toolbar.append(monBtn);
-  btn('Undo', () => app.undo(), 'Ctrl+Z');
-  btn('Redo', () => app.redo(), 'Ctrl+Y');
-  btn('Help', () => app.openHelp());
+  const library = document.getElementById('library');
 
   function sect(title) {
     return el('h3', {}, title);
   }
+
   function slider(label, min, max, step, value, oninput, onchange, fmt) {
     const val = el('span', { class: 'val' }, fmt ? fmt(value) : value);
     const r = el('input', { type: 'range', min, max, step, value });
@@ -123,6 +22,7 @@ export function initPanels(app) {
   }
 
   function partEditor(p) {
+    const scene = app.scene();
     const box = el('div');
     box.append(sect('Part: ' + p.name));
     const name = el('input', { type: 'text', value: p.name, style: 'width:100%' });
@@ -141,13 +41,13 @@ export function initPanels(app) {
     box.append(slider('Y', -1000, 2000, 1, cur('y'), v => write('y', v), () => app.commit('move'), v => Math.round(v)));
     box.append(slider('Rot', -180, 180, 1, cur('rot'), v => write('rot', v), () => app.commit('rotate'), v => Math.round(v) + '\u00b0'));
     box.append(slider('Scale', 0.05, 4, 0.01, cur('sx'), v => { write('sx', v); write('sy', v); }, () => app.commit('scale'), v => Math.round(v * 100) + '%'));
-    box.append(slider('Opacity', 0, 1, 0.01, p.opacity, v => { p.opacity = v; app.requestRender(); }, () => app.commit('opacity')));
+    box.append(slider('Opacity', 0, 1, 0.01, cur('opacity'), v => write('opacity', v), () => app.commit('opacity'), v => Math.round(v * 100) + '%'));
 
     const parents = el('select', { style: 'max-width:150px' });
     parents.append(el('option', { value: '' }, 'no parent'));
-    for (const q of app.project.parts) {
+    for (const q of scene.parts) {
       if (q.id === p.id) continue;
-      if (getDescendants(app.project.parts, p.id).some(d => d.id === q.id)) continue;
+      if (getDescendants(scene.parts, p.id).some(d => d.id === q.id)) continue;
       parents.append(el('option', { value: q.id, selected: q.id === p.parent ? '' : undefined }, q.name));
     }
     parents.addEventListener('change', () => {
@@ -156,18 +56,13 @@ export function initPanels(app) {
     });
     box.append(el('div', { class: 'row' }, el('label', {}, 'Parent'), parents));
 
-    const vis = el('input', { type: 'checkbox' });
-    vis.checked = p.visible;
-    vis.addEventListener('change', () => { p.visible = vis.checked; app.requestRender(); app.commit('visibility'); });
-    box.append(el('div', { class: 'row' }, el('label', {}, 'Visible'), vis));
-
     box.append(el('div', { class: 'row' },
-      el('button', { onclick: () => { app.keyAll(p); } }, 'Key pose'),
+      el('button', { onclick: () => app.keyPose(p) }, 'Key pose'),
       el('button', { onclick: () => { for (const k of Object.keys(p.keys)) p.keys[k] = []; app.commit('clear keys'); } }, 'Clear keys')
     ));
 
     if (p.images.length > 1) {
-      box.append(sect('Mouth / shape (keys at playhead)'));
+      box.append(sect('Mouth / shape (key at playhead)'));
       const names = p.images.length <= 5 ? VISEME_NAMES : p.images.map((_, i) => 'shape ' + (i + 1));
       const row = el('div', { class: 'row' });
       p.images.forEach((_, i) => {
@@ -185,40 +80,39 @@ export function initPanels(app) {
     const actions = el('div', { class: 'row' });
     actions.append(
       el('button', { onclick: () => app.openEditor(p, Math.round(partValueAt(p, 'frame', f))) }, 'Draw / edit'),
-      el('button', { onclick: () => app.duplicatePart(p) }, 'Duplicate'),
+      el('button', { onclick: () => app.duplicateSelection() }, 'Duplicate'),
+      el('button', { onclick: () => app.copySelection() }, 'Copy'),
       el('button', {
         class: 'danger',
         onclick: () => {
-          const subs = getDescendants(app.project.parts, p.id);
+          const subs = getDescendants(scene.parts, p.id);
           if (!confirm(`Delete ${p.name}${subs.length ? ' and its ' + subs.length + ' child parts' : ''}?`)) return;
-          app.saveBefore();
-          app.project.parts = app.project.parts.filter(q => q.id !== p.id && !subs.some(s => s.id === q.id));
-          app.select(null);
-          app.commit('delete part');
+          app.deletePart(p);
         }
       }, 'Delete')
     );
     const zrow = el('div', { class: 'row' });
     const zbtn = (dir) => el('button', {
       onclick: () => {
-        const i = app.project.parts.indexOf(p);
-        const j = clamp(i + dir, 0, app.project.parts.length - 1);
-        app.project.parts.splice(i, 1);
-        app.project.parts.splice(j, 0, p);
+        const i = scene.parts.indexOf(p);
+        const j = clamp(i + dir, 0, scene.parts.length - 1);
+        scene.parts.splice(i, 1);
+        scene.parts.splice(j, 0, p);
         app.commit('reorder');
       }
-    }, dir < 0 ? 'Back' : 'Front');
+    }, dir < 0 ? 'Send back' : 'Bring front');
     zrow.append(el('label', {}, 'Layer'), zbtn(-1), zbtn(1));
     box.append(actions, zrow);
     return box;
   }
 
   function cameraEditor() {
+    const scene = app.scene();
     const box = el('div');
     box.append(sect('Camera'));
-    box.append(el('p', { style: 'color:var(--dim)' }, 'Drag the stage to pan, mouse wheel to zoom. Turn on Auto-key to animate the camera.'));
+    box.append(el('p', { class: 'hint' }, 'Pick the Camera tool to drag it. Turn on Auto-key to animate it. The Hand tool only pans your view.'));
     const f = Math.round(app.playhead);
-    const cam = app.project.camera;
+    const cam = scene.camera;
     const write = (prop, v) => {
       if (app.autokey || app.recMotion) setPartKey(cam, prop, f, v);
       else cam[prop] = v;
@@ -228,7 +122,7 @@ export function initPanels(app) {
     box.append(slider('X', -2000, 3000, 1, cameraValueAt(cam, 'x', f), v => write('x', v), () => app.commit('camera'), v => Math.round(v)));
     box.append(slider('Y', -2000, 3000, 1, cameraValueAt(cam, 'y', f), v => write('y', v), () => app.commit('camera'), v => Math.round(v)));
     box.append(el('div', { class: 'row' },
-      el('button', { onclick: () => { app.keyAll(cam); } }, 'Key camera'),
+      el('button', { onclick: () => app.keyPose(cam) }, 'Key camera'),
       el('button', { onclick: () => { for (const k of Object.keys(cam.keys)) cam.keys[k] = []; app.commit('clear cam keys'); } }, 'Clear keys')
     ));
     return box;
@@ -270,20 +164,18 @@ export function initPanels(app) {
       el('button', {
         title: 'Generate mouth keys on the selected part from this audio',
         onclick: () => {
-          const sel = app.selection;
-          const p = sel && sel.type === 'part' ? app.project.parts.find(q => q.id === sel.id) : null;
+          const p = app.selectedPart();
           if (!p || p.images.length < 2) {
-            alert('First click a mouth/shape part in the timeline (a part with 2+ shapes), then use this.');
+            alert('First click a mouth/shape part (a part with 2+ shapes), then use this.');
             return;
           }
           if (!entry) return;
-          app.saveBefore();
           const vis = analyzeVisemes(entry.data, entry.sr, app.project.fps);
           p.keys.frame = [];
           let prev = -1;
           vis.forEach((v, i) => {
             const fr = clip.start + i;
-            if (fr >= app.project.frames) return;
+            if (fr >= app.scene().frames) return;
             if (v !== prev) {
               setPartKey(p, 'frame', fr, v);
               prev = v;
@@ -296,24 +188,25 @@ export function initPanels(app) {
         class: 'danger',
         onclick: () => {
           if (!confirm('Delete this audio clip?')) return;
-          app.saveBefore();
-          app.project.audio = app.project.audio.filter(c => c.id !== clip.id);
+          const scene = app.scene();
+          scene.audio = scene.audio.filter(c => c.id !== clip.id);
           app.select(null);
           app.commit('delete audio');
         }
       }, 'Delete')
     );
     box.append(actions);
-    box.append(el('p', { style: 'color:var(--dim)' }, `start frame ${clip.start}, length ${entry ? (entry.data.length / entry.sr).toFixed(1) : '?'}s (before speed). Drag the clip in the Audio row to move it.`));
+    box.append(el('p', { class: 'hint' }, `start frame ${clip.start}, length ${entry ? (entry.data.length / entry.sr).toFixed(1) : '?'}s (before speed). Drag the clip in the Audio row to move it.`));
     return box;
   }
 
   function sceneEditor() {
+    const scene = app.scene();
     const box = el('div');
-    box.append(sect('Scene'));
-    const len = el('input', { type: 'number', value: app.project.frames, min: 24, max: 7200, style: 'width:70px' });
+    box.append(sect('Document: ' + scene.name));
+    const len = el('input', { type: 'number', value: scene.frames, min: 24, max: 7200, style: 'width:70px' });
     len.addEventListener('change', () => {
-      app.project.frames = clamp(Math.round(+len.value) || 288, 24, 7200);
+      scene.frames = clamp(Math.round(+len.value) || 288, 24, 7200);
       app.commit('length');
     });
     const fps = el('input', { type: 'number', value: app.project.fps, min: 8, max: 60, style: 'width:50px' });
@@ -323,32 +216,137 @@ export function initPanels(app) {
     });
     box.append(el('div', { class: 'row' }, el('label', {}, 'Length'), len, 'frames'));
     box.append(el('div', { class: 'row' }, el('label', {}, 'FPS'), fps));
-    box.append(el('p', { style: 'color:var(--dim)' },
-      'Click a part on the stage or in the timeline to edit it. Click Camera (left) to edit the camera.'));
+
+    const bgColor = el('input', { type: 'color', value: scene.bg.color, title: 'Background color' });
+    bgColor.addEventListener('input', () => {
+      scene.bg.color = bgColor.value;
+      scene.bg.image = null;
+      app.requestRender();
+    });
+    bgColor.addEventListener('change', () => app.commit('background color'));
+    const bgImage = el('button', { onclick: () => app.pickBackgroundImage() }, 'Background image...');
+    box.append(el('div', { class: 'row' }, el('label', {}, 'Background'), bgColor, bgImage));
+
+    box.append(el('p', { class: 'hint' },
+      'Click a part on the stage or in the layers list to edit it. Click the Audio row to edit voices.'));
     return box;
   }
 
+  function libImageEditor(libId) {
+    const entry = app.project.lib.images[libId];
+    if (!entry) return el('div');
+    const box = el('div');
+    box.append(sect('Library image: ' + entry.name));
+    const name = el('input', { type: 'text', value: entry.name, style: 'width:100%' });
+    name.addEventListener('change', () => { entry.name = name.value; app.commit('rename'); });
+    box.append(name);
+    box.append(el('p', { class: 'hint' }, `${entry.w} x ${entry.h} px`));
+    const usedBy = [];
+    for (const s of app.project.scenes) {
+      for (const p of s.parts) {
+        if (p.images.includes(libId)) usedBy.push(s.name + ' / ' + p.name);
+        if (s.bg.image === libId) usedBy.push(s.name + ' / background');
+      }
+    }
+    if (usedBy.length) box.append(el('p', { class: 'hint' }, 'Used by: ' + usedBy.join(', ')));
+    box.append(el('div', { class: 'row' },
+      el('button', { onclick: () => app.insertPartFromLib(libId) }, 'Insert as part'),
+      el('button', {
+        onclick: () => {
+          const scene = app.scene();
+          scene.bg.image = libId;
+          app.commit('set background');
+          app.select(null);
+        }
+      }, 'Set as background')
+    ));
+    if (!usedBy.length) {
+      box.append(el('div', { class: 'row' }, el('button', {
+        class: 'danger',
+        onclick: () => {
+          delete app.project.lib.images[libId];
+          app.select(null);
+          app.commit('delete library image');
+        }
+      }, 'Delete from library')));
+    }
+    return box;
+  }
+
+  function libAudioEditor(libId) {
+    const entry = app.project.lib.audio[libId];
+    if (!entry) return el('div');
+    const box = el('div');
+    box.append(sect('Library audio: ' + entry.name));
+    const name = el('input', { type: 'text', value: entry.name, style: 'width:100%' });
+    name.addEventListener('change', () => { entry.name = name.value; app.commit('rename'); });
+    box.append(name);
+    box.append(el('p', { class: 'hint' }, `${(entry.data.length / entry.sr).toFixed(1)}s`));
+    const used = app.project.scenes.some(s => s.audio.some(c => c.src === libId));
+    box.append(el('div', { class: 'row' },
+      el('button', { onclick: () => app.insertAudioAtPlayhead(libId) }, 'Insert at playhead')
+    ));
+    if (!used) {
+      box.append(el('div', { class: 'row' }, el('button', {
+        class: 'danger',
+        onclick: () => {
+          delete app.project.lib.audio[libId];
+          app.select(null);
+          app.commit('delete library audio');
+        }
+      }, 'Delete from library')));
+    }
+    return box;
+  }
+
+  function buildLibrary() {
+    library.innerHTML = '';
+    const imgs = Object.entries(app.project.lib.images);
+    const auds = Object.entries(app.project.lib.audio);
+    if (!imgs.length && !auds.length) {
+      library.append(el('p', { class: 'hint' }, 'Images and audio you add appear here.'));
+      return;
+    }
+    for (const [id, entry] of imgs) {
+      const thumb = el('canvas', { width: 34, height: 34, class: 'lib-icon' });
+      const tctx = thumb.getContext('2d');
+      const bmp = app.bitmaps.get(id);
+      if (bmp) {
+        const s = Math.min(34 / bmp.width, 34 / bmp.height);
+        tctx.drawImage(bmp, (34 - bmp.width * s) / 2, (34 - bmp.height * s) / 2, bmp.width * s, bmp.height * s);
+      }
+      const item = el('div', {
+        class: 'lib-item' + (app.selection?.type === 'libimg' && app.selection.id === id ? ' sel' : ''),
+        title: entry.name
+      }, thumb, el('span', { class: 'lib-name' }, entry.name));
+      item.addEventListener('click', () => app.select({ type: 'libimg', id }));
+      library.append(item);
+    }
+    for (const [id, entry] of auds) {
+      const item = el('div', {
+        class: 'lib-item' + (app.selection?.type === 'libaudio' && app.selection.id === id ? ' sel' : ''),
+        title: entry.name
+      }, el('span', { class: 'lib-icon' }, '\u266b'), el('span', { class: 'lib-name' }, entry.name + ' (' + (entry.data.length / entry.sr).toFixed(1) + 's)'));
+      item.addEventListener('click', () => app.select({ type: 'libaudio', id }));
+      library.append(item);
+    }
+  }
+
   app.refreshPanels = () => {
+    library && buildLibrary();
     props.innerHTML = '';
     const sel = app.selection;
     if (sel && sel.type === 'part') {
-      const p = app.project.parts.find(q => q.id === sel.id);
-      if (p) {
-        props.append(partEditor(p));
-        return;
-      }
+      const p = app.scene().parts.find(q => q.id === sel.id);
+      if (p) return props.append(partEditor(p));
     }
-    if (sel && sel.type === 'camera') {
-      props.append(cameraEditor());
-      return;
-    }
+    if (sel && sel.type === 'camera') return props.append(cameraEditor());
     if (sel && sel.type === 'audio') {
-      const c = app.project.audio.find(q => q.id === sel.id);
-      if (c) {
-        props.append(audioEditor(c));
-        return;
-      }
+      const c = app.scene().audio.find(q => q.id === sel.id);
+      if (c) return props.append(audioEditor(c));
     }
+    if (sel && sel.type === 'libimg') return props.append(libImageEditor(sel.id));
+    if (sel && sel.type === 'libaudio') return props.append(libAudioEditor(sel.id));
     props.append(sceneEditor());
   };
 }

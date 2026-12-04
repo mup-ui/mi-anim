@@ -1,12 +1,19 @@
-import { newProject, makePart, serializeProject, deserializeProject, addLibImage, ensureBitmap, setPartKey, partValueAt, cameraValueAt, worldMatrices } from './core/state.js';
-import { addDefaultPuppet } from './core/puppet.js';
+import {
+  newProject, makeScene, makePart, serializeProject, deserializeProject, migrate,
+  addLibImage, ensureBitmap, setPartKey, partValueAt, getScene, worldMatrices,
+  getDescendants, extractSubtree, insertSubtree, textToBitmap
+} from './core/state.js';
+import { addDefaultPuppet, duplicateSubtree } from './core/puppet.js';
 import { drawBackground, drawParts, drawOverlay } from './core/render.js';
 import { Engine } from './audio/engine.js';
 import { initStage } from './ui/stage.js';
 import { initTimeline } from './ui/timeline.js';
 import { initEditor } from './ui/editor.js';
 import { initPanels } from './ui/panels.js';
-import { el, download, uid, clamp } from './core/util.js';
+import { initTools } from './ui/tools.js';
+import { initMenubar } from './ui/menubar.js';
+import { BUILTIN_PLUGINS, makeApi } from './core/plugins.js';
+import { el, download, uid, clamp, textPrompt } from './core/util.js';
 
 const stage = document.getElementById('stage');
 const overlay = document.getElementById('overlay');
@@ -24,17 +31,39 @@ const app = {
   autokey: false,
   recMotion: false,
   selection: null,
-  selectedKey: null,
+  tlSel: null,
+  view: { zoom: 1, panX: 0, panY: 0 },
+  tool: 'select',
+  drawColor: '#111111',
+  onion: false,
   dirty: true,
   recordingExport: false,
   rec: null,
   monitorOn: false,
+  stage,
+  overlay,
+
+  scene() { return getScene(this.project); },
 
   requestRender() { this.dirty = true; },
 
+  currentFrame(p, prop) { return partValueAt(p, prop, Math.round(this.playhead)); },
+
+  selectedPart() {
+    const s = this.selection;
+    if (!s || s.type !== 'part') return null;
+    return this.scene().parts.find(p => p.id === s.id) || null;
+  },
+
+  setTool(t) {
+    this.tool = t;
+    overlay.style.cursor = t === 'hand' ? 'grab' : (t === 'text' ? 'text' : 'default');
+    if (this.markTools) this.markTools();
+  },
+
   select(sel) {
     this.selection = sel;
-    this.selectedKey = null;
+    this.tlSel = null;
     document.getElementById('stage-box').classList.toggle('sel-cam', !!sel && sel.type === 'camera');
     this.refreshTimeline();
     this.refreshPanels();
@@ -55,79 +84,97 @@ const app = {
   addLibImage(name, bmp) { return addLibImage(this.project, name, bmp); },
 
   openEditor(part, frameIdx) {
-    this.editor.openEditor(this.project, part, frameIdx, (pivot, p, fi) => {
+    this.editor.openEditor(this.project, part, frameIdx, (pivot, p) => {
       if (pivot) p.pivot = { ...pivot };
       this.commit('edit drawing');
     });
   },
 
-  keyAll(obj) {
+  keyPose(obj) {
     const f = Math.round(this.playhead);
-    if (!obj.keys) return;
-    const isCam = this.project.camera === obj;
-    const props = isCam ? ['x', 'y', 'zoom'] : ['x', 'y', 'rot', 'sx', 'sy'];
+    const isCam = this.scene().camera === obj;
+    const props = isCam ? ['x', 'y', 'zoom'] : ['x', 'y', 'rot', 'sx', 'sy', 'opacity'];
     for (const prop of props) {
-      const v = isCam ? cameraValueAt(obj, prop, f) : partValueAt(obj, prop, f);
+      const v = partValueAt(obj, prop, f);
       setPartKey(obj, prop, f, v);
     }
-    this.commit('add key');
+    this.commit(isCam ? 'key camera' : 'key pose');
   },
 
-  duplicatePart(p) {
-    this.saveBefore();
-    const clones = duplicateSubtree(this.project, p.id, (n) => n + ' copy');
+  copySelection() {
+    const p = this.selectedPart();
+    if (!p) return;
+    clipboard = extractSubtree(this.scene().parts, p.id);
+  },
+
+  pasteSelection() {
+    if (!clipboard) return;
+    const root = insertSubtree(this.scene(), clipboard);
+    this.select({ type: 'part', id: root.id });
+    this.commit('paste');
+  },
+
+  duplicateSelection() {
+    const p = this.selectedPart();
+    if (!p) return;
+    const clones = duplicateSubtree(this.scene(), p.id, (n) => n + ' copy');
     this.select({ type: 'part', id: clones[0].id });
     this.commit('duplicate');
   },
 
-  seek(f) {
-    this.playhead = clamp(f, 0, this.project.frames);
-    if (this.playing) this.engine.play(this.project, this.playhead, null);
-    this.updatePlayhead();
-    this.refreshPanelsSoft();
-    this.requestRender();
+  deletePart(p) {
+    const scene = this.scene();
+    const subs = getDescendants(scene.parts, p.id);
+    scene.parts = scene.parts.filter(q => q.id !== p.id && !subs.some(s => s.id === q.id));
+    this.select(null);
+    this.commit('delete part');
   },
 
-  refreshPanelsSoft() {
+  seek(f) {
+    this.playhead = clamp(f, 0, this.scene().frames);
+    if (this.playing) this.engine.play(this.project, this.scene(), Math.round(this.playhead), null);
+    this.updatePlayhead();
     if (!this.playing) this.refreshPanels();
+    this.requestRender();
   },
 
   play() {
     if (this.playing) return;
     this.engine.ensure().then(() => {
       this.playing = true;
-      document.getElementById('btn-play').textContent = 'Pause';
-      this.engine.play(this.project, this.playhead, null);
+      this.syncTransport();
+      this.engine.play(this.project, this.scene(), Math.round(this.playhead), null);
     }).catch(e => alert('Audio error: ' + e.message));
   },
 
   pause() {
     this.playing = false;
     this.engine.stop();
-    document.getElementById('btn-play').textContent = 'Play';
+    this.syncTransport();
   },
 
   togglePlay() { this.playing ? this.pause() : this.play(); },
 
-  stopAtEnd() {
-    this.pause();
-    this.refreshTimeline();
+  syncTransport() {
+    const b = document.getElementById('btn-play');
+    if (b) b.textContent = this.playing ? 'Pause' : 'Play';
   },
 
   async toggleRecord() {
     if (this.rec) {
-      const btn = document.getElementById('btn-record');
-      btn.textContent = 'Record mic';
+      const btn = document.getElementById('tl-record');
+      if (btn) btn.textContent = 'Record mic';
       const handle = this.rec;
       this.rec = null;
       const { data, sr } = await handle.stop();
       if (this.monitorOn) this.toggleMonitor();
       if (data.length < sr * 0.05) { alert('Recording too short'); return; }
-      const n = this.project.audio.length + 1;
+      const scene = this.scene();
+      const n = Object.keys(this.project.lib.audio).length + 1;
       const aid = uid();
       this.project.lib.audio[aid] = { name: 'voice ' + n, sr, data };
       const cid = uid();
-      this.project.audio.push({
+      scene.audio.push({
         id: cid, src: aid, name: 'Voice ' + n,
         start: Math.round(this.playhead),
         fx: { pitch: 0, speed: 1, reverb: 0, robot: 0, vol: 1 }
@@ -139,7 +186,8 @@ const app = {
     try {
       await this.engine.ensure();
       this.rec = await this.engine.startRecord();
-      document.getElementById('btn-record').textContent = 'Stop rec';
+      const btn = document.getElementById('tl-record');
+      if (btn) btn.textContent = 'Stop rec';
     } catch (e) {
       alert('Could not use the microphone: ' + e.message);
     }
@@ -147,11 +195,9 @@ const app = {
 
   toggleMonitor() {
     this.monitorOn = !this.monitorOn;
-    document.querySelectorAll('#toolbar button').forEach(b => {
-      if (b.textContent.startsWith('Monitor')) b.textContent = 'Monitor: ' + (this.monitorOn ? 'ON' : 'OFF');
-    });
+    if (this._monitorBtn) this._monitorBtn.textContent = 'Monitor: ' + (this.monitorOn ? 'ON' : 'OFF');
     const sel = this.selection;
-    const clip = sel && sel.type === 'audio' ? this.project.audio.find(c => c.id === sel.id) : null;
+    const clip = sel && sel.type === 'audio' ? this.scene().audio.find(c => c.id === sel.id) : null;
     if (this.rec) this.rec.setMonitor(this.monitorOn, clip ? clip.fx.pitch : 0);
   },
 
@@ -168,11 +214,142 @@ const app = {
     src.start(t0);
   },
 
-  saveBefore() {},
+  insertPuppet() {
+    const scene = this.scene();
+    const n = scene.parts.filter(p => p.name.includes('body')).length + 1;
+    const puppet = addDefaultPuppet(this.project, scene, 'Kid ' + n, {
+      shirt: ['#cf2f3c', '#2f9e44', '#e8b23a', '#8b5cf6', '#f97316'][n % 5],
+      hat: ['#3f6fd1', '#1c7c54', '#b91c1c', '#0e7490', '#7c3aed'][n % 5],
+      x: 400 + (n % 3) * 240
+    });
+    this.select({ type: 'part', id: puppet.root.id });
+    this.commit('add puppet');
+  },
+
+  insertPart() {
+    const scene = this.scene();
+    const c = document.createElement('canvas');
+    c.width = 256; c.height = 256;
+    const id = this.addLibImage('part', c);
+    const p = makePart({ name: 'part', images: [id], x: 640, y: 360, pivot: { x: 128, y: 128 } });
+    scene.parts.push(p);
+    this.invalidateBitmap(id);
+    this.select({ type: 'part', id: p.id });
+    this.commit('new part');
+    this.openEditor(p, 0);
+  },
+
+  async insertImagePart() {
+    const file = await pickFile('image/*');
+    if (!file) return;
+    let bmp = await createImageBitmap(file);
+    if (bmp.width > 1024) {
+      const s = 1024 / bmp.width;
+      const c = document.createElement('canvas');
+      c.width = Math.round(bmp.width * s);
+      c.height = Math.round(bmp.height * s);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      bmp = c;
+    }
+    const name = file.name.replace(/\.[^.]+$/, '');
+    const id = this.addLibImage(name, bmp);
+    const p = makePart({ name, images: [id], pivot: { x: bmp.width / 2, y: bmp.height / 2 } });
+    this.scene().parts.push(p);
+    this.invalidateBitmap(id);
+    this.select({ type: 'part', id: p.id });
+    this.commit('add image part');
+  },
+
+  insertPartFromLib(libId) {
+    const entry = this.project.lib.images[libId];
+    const p = makePart({ name: entry.name, images: [libId], pivot: { x: entry.w / 2, y: entry.h / 2 } });
+    this.scene().parts.push(p);
+    this.select({ type: 'part', id: p.id });
+    this.commit('insert part');
+  },
+
+  async insertText(stagePt = null) {
+    const text = await textPrompt('Text to place:', '');
+    if (!text) return;
+    const bmp = textToBitmap(text, 64, this.drawColor);
+    const id = this.addLibImage('text: ' + text.slice(0, 20), bmp);
+    const p = makePart({
+      name: 'text: ' + text.slice(0, 20),
+      images: [id],
+      x: stagePt ? stagePt[0] : 640,
+      y: stagePt ? stagePt[1] : 360,
+      pivot: { x: bmp.width / 2, y: bmp.height / 2 }
+    });
+    this.scene().parts.push(p);
+    this.invalidateBitmap(id);
+    this.select({ type: 'part', id: p.id });
+    this.commit('add text');
+  },
+
+  newDrawingFrame(part) {
+    const fi = Math.min(Math.round(partValueAt(part, 'frame', this.playhead)), part.images.length - 1);
+    const srcId = part.images[fi];
+    const srcEntry = this.project.lib.images[srcId];
+    const c = document.createElement('canvas');
+    c.width = srcEntry.w; c.height = srcEntry.h;
+    const bmp = this.bitmaps.get(srcId);
+    if (bmp) c.getContext('2d').drawImage(bmp, 0, 0);
+    const id = this.addLibImage(srcEntry.name + ' f' + Math.round(this.playhead), c);
+    part.images.push(id);
+    setPartKey(part, 'frame', Math.round(this.playhead), part.images.length - 1);
+    this.invalidateBitmap(id);
+    this.commit('new drawing frame');
+    this.openEditor(part, part.images.length - 1);
+  },
+
+  async pickBackgroundImage() {
+    const file = await pickFile('image/*');
+    if (!file) return;
+    let bmp = await createImageBitmap(file);
+    if (bmp.width > 2048) {
+      const s = 2048 / bmp.width;
+      const c = document.createElement('canvas');
+      c.width = 2048;
+      c.height = Math.round(bmp.height * s);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      bmp = c;
+    }
+    const id = this.addLibImage('background', bmp);
+    this.scene().bg.image = id;
+    this.invalidateBitmap(id);
+    this.commit('background image');
+  },
+
+  insertAudioAtPlayhead(libId) {
+    const scene = this.scene();
+    const cid = uid();
+    scene.audio.push({
+      id: cid, src: libId, name: this.project.lib.audio[libId].name,
+      start: Math.round(this.playhead),
+      fx: { pitch: 0, speed: 1, reverb: 0, robot: 0, vol: 1 }
+    });
+    this.select({ type: 'audio', id: cid });
+    this.commit('insert audio');
+  },
+
+  switchScene(i) {
+    this.project.activeScene = i;
+    this.playhead = 0;
+    this.pause();
+    this.select(null);
+    this.requestRender();
+  },
+
+  addScene() {
+    this.project.scenes.push(makeScene('Scene ' + (this.project.scenes.length + 1)));
+    this.switchScene(this.project.scenes.length - 1);
+    this.commit('add scene');
+  },
+
   undo() { history.undo(this); },
   redo() { history.redo(this); },
 
-  commit(label) {
+  commit() {
     history.push(this);
     autosave();
     this.refreshTimeline();
@@ -195,6 +372,18 @@ const app = {
     startWebcam();
   }
 };
+
+let clipboard = null;
+
+async function pickFile(accept) {
+  return new Promise((resolve) => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = accept;
+    inp.onchange = () => resolve(inp.files[0] || null);
+    inp.click();
+  });
+}
 
 const history = {
   states: [],
@@ -243,16 +432,25 @@ function autosave() {
   autosaveTimer = setTimeout(() => {
     try {
       localStorage.setItem('mi-anim-autosave', JSON.stringify(serializeProject(app.project)));
-    } catch (e) { /* storage full: skip */ }
+    } catch (e) { void e; }
   }, 800);
 }
 
 function render() {
-  const p = app.project;
-  drawBackground(sctx, p, app.bitmaps);
-  drawParts(sctx, p, app.playhead, app.bitmaps);
-  const worlds = worldMatrices(p.parts, app.playhead);
-  drawOverlay(octx, p, app.playhead, app.selection, worlds);
+  const scene = app.scene();
+  drawBackground(sctx, scene, app.bitmaps);
+  if (app.onion && !app.playing) {
+    if (app.playhead >= 1) drawParts(sctx, scene, app.playhead - 1, app.bitmaps, app.view, 0.22);
+    if (app.playhead < scene.frames) drawParts(sctx, scene, app.playhead + 1, app.bitmaps, app.view, 0.22);
+  }
+  drawParts(sctx, scene, app.playhead, app.bitmaps, app.view);
+  let worlds = new Map();
+  try {
+    worlds = worldMatrices(scene.parts, app.playhead);
+  } catch (e) {
+    console.error(e);
+  }
+  drawOverlay(octx, scene, app.project.lib, app.playhead, app.selection, worlds, app.view);
 }
 
 let last = performance.now();
@@ -261,18 +459,18 @@ function tick(now) {
   last = now;
   if (app.playing) {
     app.playhead += dt * app.project.fps;
-    if (app.playhead >= app.project.frames) {
+    if (app.playhead >= app.scene().frames) {
       if (app.loop && !app.recordingExport) {
         app.playhead = 0;
-        app.engine.play(app.project, 0, null);
+        app.engine.play(app.project, app.scene(), 0, null);
       } else {
-        app.playhead = app.project.frames;
-        app.stopAtEnd();
+        app.playhead = app.scene().frames;
+        app.pause();
+        app.refreshTimeline();
       }
     }
     app.updatePlayhead();
     app.dirty = true;
-    if (!app.propsDragging) app.refreshPanelsSoft();
   }
   if (app.dirty) {
     render();
@@ -290,148 +488,240 @@ function fitStage() {
 }
 window.addEventListener('resize', fitStage);
 
-async function start() {
-  let loaded = null;
-  try {
-    const raw = localStorage.getItem('mi-anim-autosave');
-    if (raw) loaded = await deserializeProject(JSON.parse(raw));
-  } catch (e) { loaded = null; }
-  app.project = loaded || newProject();
-  if (!loaded) {
-    addDefaultPuppet(app.project, 'Kid', { x: 640, y: 430 });
-  }
-  rememberAudio(app.project);
-  history.push(app);
+function buildMenus() {
+  const scene = () => app.scene();
+  const selected = () => app.selectedPart();
+  return [
+    { label: 'File', items: [
+      { label: 'New project', sc: '', act: newProjectAction },
+      { label: 'Open project...', act: openProjectAction },
+      { label: 'Save project as...', act: saveProjectAction },
+      '-',
+      { label: 'Export video (WebM)', act: () => exportWebM() },
+      { label: 'Export frame (PNG)', sc: '', act: exportFrame }
+    ] },
+    { label: 'Edit', items: [
+      { label: 'Undo', sc: 'Ctrl+Z', act: () => app.undo() },
+      { label: 'Redo', sc: 'Ctrl+Y', act: () => app.redo() },
+      '-',
+      { label: 'Copy', sc: 'Ctrl+C', act: () => app.copySelection() },
+      { label: 'Paste', sc: 'Ctrl+V', act: () => app.pasteSelection() },
+      { label: 'Duplicate', sc: 'Ctrl+D', act: () => app.duplicateSelection() },
+      '-',
+      { label: 'Delete selected', sc: 'Del', act: deleteSelected },
+      { label: 'Select camera', act: () => app.select({ type: 'camera' }) }
+    ] },
+    { label: 'View', items: [
+      { label: 'Play / pause', sc: 'Space', act: () => app.togglePlay() },
+      { label: 'Go to start', sc: 'Home', act: () => app.seek(0) },
+      { label: 'Go to end', sc: 'End', act: () => app.seek(scene().frames) },
+      '-',
+      { label: 'Zoom in', sc: '+', act: () => zoomView(1.25) },
+      { label: 'Zoom out', sc: '-', act: () => zoomView(0.8) },
+      { label: 'Reset view', sc: '0', act: () => app.resetView() },
+      '-',
+      { label: 'Onion skin on/off', sc: 'O', act: toggleOnion },
+      { label: 'Loop playback', act: () => { app.loop = !app.loop; } }
+    ] },
+    { label: 'Insert', items: [
+      { label: 'Key pose at playhead', sc: 'F6', act: () => { const p = selected(); p ? app.keyPose(p) : app.keyPose(scene().camera); } },
+      '-',
+      { label: 'New part', act: () => app.insertPart() },
+      { label: 'Image part...', act: () => app.insertImagePart() },
+      { label: 'Puppet', act: () => app.insertPuppet() },
+      { label: 'Text...', sc: 'T', act: () => app.insertText() },
+      { label: 'New drawing frame', act: () => { const p = selected(); if (p) app.newDrawingFrame(p); else alert('Select a part first.'); } },
+      { label: 'Audio at playhead...', act: insertAudioFile },
+      '-',
+      { label: 'Scene', act: () => app.addScene() }
+    ] },
+    { label: 'Modify', items: [
+      { label: 'Flip horizontal', act: () => flipSelected('sx') },
+      { label: 'Flip vertical', act: () => flipSelected('sy') },
+      '-',
+      { label: 'Bring to front', act: () => reorderSelected(1) },
+      { label: 'Send to back', act: () => reorderSelected(-1) },
+      '-',
+      { label: 'Document settings', act: () => app.select(null) }
+    ] },
+    { label: 'Plugins', items: buildPluginItems() },
+    { label: 'Help', items: [
+      { label: 'Guide', sc: 'F1', act: () => app.openHelp() },
+      { label: 'About', act: () => alert('Mi-Anim ' + VERSION + '\n\nA 2D cutout animation app.\nSaved work autosaves in the app; use File > Save to keep a copy.') }
+    ] }
+  ];
+}
 
-  await app.ensureBitmaps();
-
-  initStage(app);
-  app.rowsScroll = document.getElementById('rows-scroll');
-  initTimeline(app);
-  app.editor = initEditor(app);
-  initPanels(app);
-  app.refreshAll();
-  fitStage();
-
-  document.getElementById('btn-play').addEventListener('click', () => app.togglePlay());
-  document.getElementById('btn-prev').addEventListener('click', () => app.seek(Math.round(app.playhead) - 1));
-  document.getElementById('btn-next').addEventListener('click', () => app.seek(Math.round(app.playhead) + 1));
-  const akBtn = document.getElementById('btn-autokey');
-  akBtn.addEventListener('click', () => {
-    app.autokey = !app.autokey;
-    akBtn.classList.toggle('on', app.autokey);
-    akBtn.textContent = 'Auto-key: ' + (app.autokey ? 'ON' : 'OFF');
-  });
-  const rmBtn = document.getElementById('btn-recmotion');
-  rmBtn.addEventListener('click', () => {
-    app.recMotion = !app.recMotion;
-    rmBtn.classList.toggle('on', app.recMotion);
-    rmBtn.textContent = 'Rec motion: ' + (app.recMotion ? 'ON' : 'OFF');
-    if (app.recMotion) {
-      app.autokey = true;
-      akBtn.classList.add('on');
-      akBtn.textContent = 'Auto-key: ON';
-      app.play();
+function buildPluginItems() {
+  const items = BUILTIN_PLUGINS.map(pl => ({
+    label: pl.name,
+    act: () => {
+      try {
+        pl.run(makeApi(app));
+      } catch (e) {
+        alert('Plugin error: ' + e.message);
+      }
     }
-  });
-  document.getElementById('btn-new').addEventListener('click', () => {
-    if (!confirm('Start a new empty project? (Save first if you want to keep this one.)')) return;
-    localStorage.removeItem('mi-anim-autosave');
-    app.project = newProject();
-    audioDataStore.clear();
-    app.bitmaps.clear();
-    addDefaultPuppet(app.project, 'Kid', { x: 640, y: 430 });
-    rememberAudio(app.project);
-    history.states = [];
-    history.ptr = -1;
-    history.push(app);
-    app.select(null);
-    app.refreshAll();
-  });
-  document.getElementById('btn-save').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify(serializeProject(app.project))], { type: 'application/json' });
-    download('my-animation.mianim.json', blob);
-  });
-  document.getElementById('btn-load').addEventListener('click', () => {
-    const inp = document.createElement('input');
-    inp.type = 'file';
-    inp.accept = '.json,application/json';
-    inp.onchange = async () => {
-      const file = inp.files[0];
+  }));
+  items.push('-');
+  items.push({
+    label: 'Load plugin file...',
+    act: async () => {
+      const file = await pickFile('.js,text/javascript');
       if (!file) return;
       try {
-        const project = await deserializeProject(JSON.parse(await file.text()));
-        app.pause();
-        app.project = project;
-        rememberAudio(app.project);
-        app.bitmaps.clear();
-        app.select(null);
-        await app.ensureBitmaps();
-        history.states = [];
-        history.ptr = -1;
-        history.push(app);
-        app.refreshAll();
+        const code = await file.text();
+        new Function('api', 'scene', 'parts', code)(makeApi(app), app.scene(), app.scene().parts);
+        app.commit('plugin');
       } catch (e) {
-        alert('Could not load: ' + e.message);
-      }
-    };
-    inp.click();
-  });
-  document.getElementById('btn-exportwebm').addEventListener('click', exportWebM);
-  document.getElementById('btn-exportpng').addEventListener('click', () => {
-    stage.toBlob(b => download('frame-' + Math.round(app.playhead) + '.png', b), 'image/png');
-  });
-  document.getElementById('btn-help').addEventListener('click', () => app.openHelp());
-  document.getElementById('help-close').addEventListener('click', () => document.getElementById('help-modal').classList.add('hidden'));
-  document.getElementById('webcam-close').addEventListener('click', () => {
-    document.getElementById('webcam-modal').classList.add('hidden');
-    stopWebcam();
-  });
-  document.getElementById('webcam-snap').addEventListener('click', snapWebcam);
-
-  window.addEventListener('keydown', (e) => {
-    const t = e.target;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
-    if (e.code === 'Space') { e.preventDefault(); app.togglePlay(); }
-    else if (e.key === ',') app.seek(Math.round(app.playhead) - (e.shiftKey ? 10 : 1));
-    else if (e.key === '.') app.seek(Math.round(app.playhead) + (e.shiftKey ? 10 : 1));
-    else if (e.key === 'ArrowLeft') app.seek(Math.round(app.playhead) - 1);
-    else if (e.key === 'ArrowRight') app.seek(Math.round(app.playhead) + 1);
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? app.redo() : app.undo(); }
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); app.redo(); }
-    else if (/^[1-9]$/.test(e.key)) {
-      const sel = app.selection;
-      const p = sel && sel.type === 'part' ? app.project.parts.find(q => q.id === sel.id) : null;
-      const i = +e.key - 1;
-      if (p && i < p.images.length) {
-        setPartKey(p, 'frame', Math.round(app.playhead), i);
-        app.commit('viseme');
-        app.refreshPanels();
-      }
-    } else if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (app.selectedKey) {
-        const p = app.project.parts.find(q => q.id === app.selectedKey.partId);
-        if (p) {
-          const arr = p.keys[app.selectedKey.prop];
-          const i = arr.findIndex(k => k.f === app.selectedKey.f);
-          if (i >= 0) arr.splice(i, 1);
-          app.selectedKey = null;
-          app.commit('delete key');
-        }
-      } else if (app.selection && app.selection.type === 'part') {
-        document.querySelector('#props .danger') && document.querySelector('#props .danger').click();
+        alert('Plugin error: ' + e.message);
       }
     }
   });
+  items.push({ label: 'Plugin help', act: () => alert('A plugin is a JavaScript file. It receives "api" (see the built-in plugins for examples), plus "scene" and "parts". It can move parts, set keys, and animate things for you.') });
+  return items;
+}
 
-  requestAnimationFrame(tick);
+const VERSION = '0.2.0';
+
+function zoomView(k) {
+  app.view.zoom = clamp(app.view.zoom * k, 0.1, 8);
+  app.requestRender();
+}
+
+function toggleOnion() {
+  app.onion = !app.onion;
+  const b = document.getElementById('onion-btn');
+  if (b) b.classList.toggle('on', app.onion);
+  app.requestRender();
+}
+
+function flipSelected(prop) {
+  const p = app.selectedPart();
+  if (!p) return alert('Select a part first.');
+  if (app.autokey) setPartKey(p, prop, Math.round(app.playhead), -partValueAt(p, prop, app.playhead));
+  else p[prop] = -p[prop];
+  app.commit('flip');
+}
+
+function reorderSelected(dir) {
+  const p = app.selectedPart();
+  if (!p) return alert('Select a part first.');
+  const parts = app.scene().parts;
+  const i = parts.indexOf(p);
+  parts.splice(i, 1);
+  if (dir > 0) parts.push(p); else parts.unshift(p);
+  app.commit('reorder');
+}
+
+function deleteSelected() {
+  const sel = app.selection;
+  if (!sel) return;
+  if (sel.type === 'part') {
+    const p = app.scene().parts.find(q => q.id === sel.id);
+    if (p) app.deletePart(p);
+  } else if (sel.type === 'audio') {
+    const scene = app.scene();
+    scene.audio = scene.audio.filter(c => c.id !== sel.id);
+    app.select(null);
+    app.commit('delete audio');
+  } else if (sel.type === 'libimg') {
+    delete app.project.lib.images[sel.id];
+    app.select(null);
+    app.commit('delete image');
+  } else if (sel.type === 'libaudio') {
+    delete app.project.lib.audio[sel.id];
+    app.select(null);
+    app.commit('delete audio');
+  }
+}
+
+function newProjectAction() {
+  if (!confirm('Start a new empty project? (Save first if you want to keep this one.)')) return;
+  localStorage.removeItem('mi-anim-autosave');
+  app.project = newProject();
+  audioDataStore.clear();
+  app.bitmaps.clear();
+  app.playhead = 0;
+  app.insertPuppet();
+  history.states = [];
+  history.ptr = -1;
+  history.push(app);
+  app.refreshAll();
+}
+
+function saveProjectAction() {
+  const blob = new Blob([JSON.stringify(serializeProject(app.project))], { type: 'application/json' });
+  download('my-animation.mianim.json', blob);
+}
+
+function openProjectAction() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.json,application/json';
+  inp.onchange = async () => {
+    const file = inp.files[0];
+    if (!file) return;
+    try {
+      const project = migrate(await deserializeProject(JSON.parse(await file.text())));
+      app.pause();
+      app.project = project;
+      rememberAudio(app.project);
+      app.bitmaps.clear();
+      app.playhead = 0;
+      app.select(null);
+      await app.ensureBitmaps();
+      history.states = [];
+      history.ptr = -1;
+      history.push(app);
+      app.refreshAll();
+    } catch (e) {
+      alert('Could not load: ' + e.message);
+    }
+  };
+  inp.click();
+}
+
+function insertAudioFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'audio/*';
+  inp.onchange = async () => {
+    const file = inp.files[0];
+    if (!file) return;
+    try {
+      await app.engine.ensure();
+      const buf = await app.engine.ctx.decodeAudioData(await file.arrayBuffer());
+      const data = buf.getChannelData(0).slice();
+      const n = Object.keys(app.project.lib.audio).length + 1;
+      const aid = uid();
+      app.project.lib.audio[aid] = { name: file.name.replace(/\.[^.]+$/, ''), sr: buf.sampleRate, data };
+      const scene = app.scene();
+      const cid = uid();
+      scene.audio.push({
+        id: cid, src: aid, name: file.name.replace(/\.[^.]+$/, ''),
+        start: Math.round(app.playhead),
+        fx: { pitch: 0, speed: 1, reverb: 0, robot: 0, vol: 1 }
+      });
+      app.select({ type: 'audio', id: cid });
+      app.commit('import audio');
+    } catch (e) {
+      alert('Could not decode audio: ' + e.message);
+    }
+  };
+  inp.click();
+}
+
+function exportFrame() {
+  stage.toBlob(b => download('frame-' + Math.round(app.playhead) + '.png', b), 'image/png');
 }
 
 async function exportWebM() {
-  if (app.recordingExport || app.project.audio.some(c => c.src && !app.project.lib.audio[c.src])) return;
+  if (app.recordingExport) return;
   if (!window.MediaRecorder) { alert('Video export is not supported here. Use the desktop app.'); return; }
   app.recordingExport = true;
   app.select(null);
+  app.pause();
   const fps = app.project.fps;
   const wasLoop = app.loop;
   app.loop = false;
@@ -440,32 +730,40 @@ async function exportWebM() {
     await app.engine.ensure();
     const dest = await app.engine.captureStreamFor(app.project);
     for (const t of dest.stream.getAudioTracks()) stream.addTrack(t);
-  } catch (e) { /* keep going, video only */ }
+  } catch (e) { void e; }
   const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
   const mimeType = types.find(t => MediaRecorder.isTypeSupported(t));
   const rec = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8000000 });
   const chunks = [];
   rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   const done = new Promise(res => { rec.onstop = res; });
-  app.playhead = 0;
-  app.play();
   rec.start(250);
-  const status = document.getElementById('btn-exportwebm');
-  status.textContent = 'Exporting...';
-  const total = app.project.frames / fps + 0.8;
-  const startedAt = performance.now();
-  await new Promise(res => {
-    const iv = setInterval(() => {
-      if (!app.playing && performance.now() - startedAt > 500) { clearInterval(iv); res(); }
-    }, 100);
-    setTimeout(() => { clearInterval(iv); res(); }, (total + 3) * 1000);
-  });
-  await new Promise(r => setTimeout(r, 700));
-  rec.stop();
-  await done;
-  app.recordingExport = false;
-  app.loop = wasLoop;
-  status.textContent = 'Export video';
+  const startedScenes = app.project.activeScene;
+  const status = document.getElementById('frame-label');
+  const setMsg = (m) => { if (status) status.textContent = m; };
+  try {
+    for (let si = 0; si < app.project.scenes.length; si++) {
+      app.project.activeScene = si;
+      app.refreshTimeline();
+      app.requestRender();
+      app.playhead = 0;
+      await new Promise(r => setTimeout(r, 120));
+      app.engine.play(app.project, app.scene(), 0, null);
+      app.playing = true;
+      const waitMs = app.scene().frames / fps * 1000 + 250;
+      await new Promise(r => setTimeout(r, waitMs));
+      app.pause();
+      setMsg('exported scene ' + (si + 1) + ' / ' + app.project.scenes.length);
+    }
+  } finally {
+    app.recordingExport = false;
+    app.loop = wasLoop;
+    app.project.activeScene = startedScenes;
+    app.playhead = 0;
+    rec.stop();
+    await done;
+    app.refreshAll();
+  }
   if (chunks.length) {
     download('mi-anim.webm', new Blob(chunks, { type: 'video/webm' }));
   } else {
@@ -505,8 +803,7 @@ function snapWebcam() {
   status.append(
     el('button', {
       onclick: () => {
-        app.saveBefore();
-        app.project.bg.image = id;
+        app.scene().bg.image = id;
         app.commit('background photo');
         document.getElementById('webcam-modal').classList.add('hidden');
         stopWebcam();
@@ -514,9 +811,8 @@ function snapWebcam() {
     }, 'Use as background'),
     el('button', {
       onclick: () => {
-        app.saveBefore();
         const p = makePart({ name: 'photo', images: [id], pivot: { x: c.width / 2, y: c.height / 2 } });
-        app.project.parts.push(p);
+        app.scene().parts.push(p);
         app.select({ type: 'part', id: p.id });
         app.commit('photo part');
         document.getElementById('webcam-modal').classList.add('hidden');
@@ -531,33 +827,37 @@ window.__app = app;
 
 const HELP = `
 <h2>What is this?</h2>
-<p>A fast cutout animation studio (construction-paper style). Make puppets out of pieces, move them, give them voices, and export a video.</p>
+<p>Mi-Anim is a 2D cutout animation app. Build puppets out of pieces, pose them on a timeline, give them voices, and export a video.</p>
 <h2>60-second start</h2>
 <ul>
-  <li>Click <b>+ Puppet</b> to add a paper doll. Click any body part on the stage to grab it. Drag to move, the orange ball to rotate, the blue square to scale.</li>
-  <li>Turn on <b>Auto-key</b>, move the playhead in the timeline (bottom), pose the puppet, move the playhead again, pose again. Press <b>Space</b> to watch it.</li>
+  <li>Use <b>Insert &gt; Puppet</b> to add a paper doll. Click a body part on the stage. Drag to move, the orange ball to rotate, the blue square to scale.</li>
+  <li>Turn on <b>Auto-key</b> (bottom left). Move the playhead in the timeline, pose, move the playhead again, pose again. Press <b>Space</b> to watch it.</li>
   <li>Or turn on <b>Rec motion</b>: it plays the scene and records every move you make, live.</li>
 </ul>
 <h2>Voice + lip sync</h2>
 <ul>
-  <li>Move the playhead where the talking starts, click <b>Record mic</b>, talk, click again to stop.</li>
-  <li>Click the purple clip in the <b>Audio</b> row. Add effects: <b>Pitch</b> shifts your voice in semitones (Deep, Chipmunk, Monster... presets included), plus speed, reverb, robot and volume.</li>
-  <li>Click the puppet's <b>mouth</b> part, then <b>Auto lipsync</b> to generate mouth keys from the audio. Fix anything by hand: select the mouth and press <b>1-5</b> at any frame to key a mouth shape (1 closed, 2 AH, 3 EE, 4 OH, 5 EF).</li>
+  <li>Move the playhead where the talking starts, click <b>Record mic</b>, talk, click again to stop. The clip appears in the Audio row.</li>
+  <li>Click the clip. Add effects: <b>Pitch</b> shifts your voice in semitones (Deep, Chipmunk, Monster... presets included), plus speed, reverb, robot and volume.</li>
+  <li>Click the puppet's <b>mouth</b> part, then <b>Auto lipsync</b> to generate mouth keys from the audio. Fix anything by hand: select the mouth and press <b>1-5</b> at any frame (1 closed, 2 AH, 3 EE, 4 OH, 5 EF).</li>
 </ul>
 <h2>Drawing and coloring</h2>
 <ul>
-  <li>Select a part and click <b>Draw / edit</b>. Brush, eraser, shapes, and a <b>Fill bucket</b> with tolerance, so you can color a rough drawing in seconds. Set the pivot with the crosshair tool.</li>
-  <li>Parts with multiple <b>shapes</b> can switch between them with keys: that is how mouths and blinking eyes work. Use <b>+ shape</b> to add more.</li>
+  <li>Select a part and use <b>Draw / edit</b> (left toolbar or double-click the part). Brush, eraser, shapes, and a <b>Fill bucket</b> with tolerance, so you can color a rough drawing in seconds.</li>
+  <li>Use <b>Insert &gt; New drawing frame</b> to draw a different picture for a part at the playhead (frame-by-frame style on top of cutout).</li>
+  <li>Parts with multiple <b>shapes</b> switch between them with keys: that is how mouths and blinking eyes work.</li>
 </ul>
-<h2>Camera, background, webcam</h2>
+<h2>Camera, view, background</h2>
 <ul>
-  <li>Click <b>Camera</b> (left side), then drag the stage to pan and use the mouse wheel to zoom. Animate it with Auto-key, just like a puppet.</li>
-  <li>Change the background with the color swatch or <b>Background image</b>. <b>Webcam</b> takes a photo you can use as a background or as a part.</li>
+  <li>The <b>Camera</b> tool moves the real camera (drag to pan, wheel to zoom, animatable with Auto-key).</li>
+  <li>The <b>Hand</b> tool and the mouse wheel only change <b>your view</b>, they are never saved in the animation.</li>
+  <li>Change the background in the Properties panel with nothing selected (color swatch or background image). <b>Webcam</b> takes a photo you can use as a background or as a part.</li>
 </ul>
-<h2>Parents and layers</h2>
+<h2>Scenes, layers, library</h2>
 <ul>
-  <li>A part with a <b>parent</b> follows it (head follows body). Change it in the part's panel.</li>
-  <li><b>Back/Front</b> changes which parts draw on top (list order).</li>
+  <li><b>Scenes</b> are tabs above the layers list (double-click a tab to rename, + adds one). Export renders them one after another.</li>
+  <li>Layers show parenting with indent. The dot toggles visibility, the square toggles lock.</li>
+  <li>The <b>Library</b> panel (right) lists every image and sound. Right-click a timeline keyframe for quick actions.</li>
+  <li><b>Plugins</b> menu has one-click actions (walk cycle, blink loop, camera moves...) and can load your own JavaScript files.</li>
 </ul>
 <h2>Hotkeys</h2>
 <table>
@@ -565,13 +865,122 @@ const HELP = `
   <tr><td><kbd>Space</kbd></td><td>Play / pause</td></tr>
   <tr><td><kbd>,</kbd> <kbd>.</kbd></td><td>Previous / next frame (hold Shift for 10)</td></tr>
   <tr><td><kbd>1</kbd>-<kbd>9</kbd></td><td>Key a mouth/shape on the selected part</td></tr>
+  <tr><td><kbd>V</kbd> <kbd>C</kbd> <kbd>H</kbd> <kbd>T</kbd></td><td>Select / Camera / Hand / Text tool</td></tr>
+  <tr><td><kbd>F6</kbd></td><td>Key pose at playhead</td></tr>
+  <tr><td><kbd>O</kbd></td><td>Onion skin on/off</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></td><td>Undo / redo</td></tr>
-  <tr><td><kbd>Delete</kbd></td><td>Delete selected key (or selected part)</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>V</kbd> / <kbd>D</kbd></td><td>Copy / paste / duplicate part</td></tr>
+  <tr><td><kbd>Delete</kbd></td><td>Delete the selection</td></tr>
+  <tr><td><kbd>Home</kbd> / <kbd>End</kbd></td><td>Go to start / end</td></tr>
 </table>
 <h2>Saving</h2>
-<p>Your work autosaves in the app. <b>Save</b> downloads a project file, <b>Load</b> opens one. <b>Export video</b> records the scene to a WebM file in real time.</p>
+<p>Your work autosaves in the app. <b>File &gt; Save project as...</b> downloads a project file, <b>File &gt; Open project...</b> opens one. <b>File &gt; Export video</b> records the scenes to a WebM file in real time.</p>
 `;
 
-document.getElementById('help-content').innerHTML = HELP;
+function addTransport() {
+  const status = document.getElementById('tl-status');
+  const play = el('button', { id: 'btn-play', title: 'Play/pause (Space)' }, 'Play');
+  play.addEventListener('click', () => app.togglePlay());
+  const prev = el('button', { id: 'btn-prev', title: 'Previous frame (,)' }, '<');
+  prev.addEventListener('click', () => app.seek(Math.round(app.playhead) - 1));
+  const next = el('button', { id: 'btn-next', title: 'Next frame (.)' }, '>');
+  next.addEventListener('click', () => app.seek(Math.round(app.playhead) + 1));
+  const ak = el('button', { id: 'btn-autokey', title: 'Auto-key: moving a part sets a keyframe at the playhead' }, 'Auto-key: OFF');
+  ak.addEventListener('click', () => {
+    app.autokey = !app.autokey;
+    ak.classList.toggle('on', app.autokey);
+    ak.textContent = 'Auto-key: ' + (app.autokey ? 'ON' : 'OFF');
+  });
+  const rm = el('button', { id: 'btn-recmotion', title: 'Record motion: play the scene and record your moves live' }, 'Rec motion: OFF');
+  rm.addEventListener('click', () => {
+    app.recMotion = !app.recMotion;
+    rm.classList.toggle('on', app.recMotion);
+    rm.textContent = 'Rec motion: ' + (app.recMotion ? 'ON' : 'OFF');
+    if (app.recMotion) {
+      app.autokey = true;
+      ak.classList.add('on');
+      ak.textContent = 'Auto-key: ON';
+      app.play();
+    }
+  });
+  const rec = el('button', { id: 'tl-record', title: 'Record your voice at the playhead' }, 'Record mic');
+  rec.style.fontWeight = '700';
+  rec.addEventListener('click', () => app.toggleRecord());
+  status.append(play, prev, next, ak, rm, rec);
+}
+
+async function start() {
+  let loaded = null;
+  try {
+    const raw = localStorage.getItem('mi-anim-autosave');
+    if (raw) loaded = migrate(await deserializeProject(JSON.parse(raw)));
+  } catch (e) { loaded = null; }
+  app.project = loaded || newProject();
+  if (!loaded) {
+    addDefaultPuppet(app.project, app.scene(), 'Kid', { x: 640, y: 430 });
+  }
+  rememberAudio(app.project);
+  history.push(app);
+
+  await app.ensureBitmaps();
+
+  initStage(app);
+  initTools(app);
+  initTimeline(app);
+  app.editor = initEditor(app);
+  initPanels(app);
+  initMenubar(app, buildMenus());
+  addTransport();
+  app.refreshAll();
+  fitStage();
+
+  document.getElementById('help-close').addEventListener('click', () => document.getElementById('help-modal').classList.add('hidden'));
+  document.getElementById('help-content').innerHTML = HELP;
+  document.getElementById('onion-btn').addEventListener('click', toggleOnion);
+  document.getElementById('webcam-close').addEventListener('click', () => {
+    document.getElementById('webcam-modal').classList.add('hidden');
+    stopWebcam();
+  });
+  document.getElementById('webcam-snap').addEventListener('click', snapWebcam);
+
+  window.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+    const k = e.key.toLowerCase();
+    if (e.code === 'Space') { e.preventDefault(); app.togglePlay(); }
+    else if (e.key === ',') app.seek(Math.round(app.playhead) - (e.shiftKey ? 10 : 1));
+    else if (e.key === '.') app.seek(Math.round(app.playhead) + (e.shiftKey ? 10 : 1));
+    else if (e.key === 'ArrowLeft') app.seek(Math.round(app.playhead) - 1);
+    else if (e.key === 'ArrowRight') app.seek(Math.round(app.playhead) + 1);
+    else if (e.key === 'Home') app.seek(0);
+    else if (e.key === 'End') app.seek(app.scene().frames);
+    else if (e.key === 'F1') { e.preventDefault(); app.openHelp(); }
+    else if (e.key === 'F6') { e.preventDefault(); const p = app.selectedPart(); p ? app.keyPose(p) : app.keyPose(app.scene().camera); }
+    else if (k === 'v' && !e.ctrlKey && !e.metaKey) app.setTool('select');
+    else if (k === 'c' && !e.ctrlKey && !e.metaKey) app.setTool('camera');
+    else if (k === 'h') app.setTool('hand');
+    else if (k === 't') app.setTool('text');
+    else if (k === 'o' && !e.ctrlKey && !e.metaKey) toggleOnion();
+    else if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? app.redo() : app.undo(); }
+    else if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); app.redo(); }
+    else if ((e.ctrlKey || e.metaKey) && k === 'c') { e.preventDefault(); app.copySelection(); }
+    else if ((e.ctrlKey || e.metaKey) && k === 'v') { e.preventDefault(); app.pasteSelection(); }
+    else if ((e.ctrlKey || e.metaKey) && k === 'd') { e.preventDefault(); app.duplicateSelection(); }
+    else if (/^[1-9]$/.test(e.key)) {
+      const p = app.selectedPart();
+      const i = +e.key - 1;
+      if (p && i < p.images.length) {
+        setPartKey(p, 'frame', Math.round(app.playhead), i);
+        app.commit('viseme');
+        app.refreshPanels();
+      }
+    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      deleteSelected();
+    }
+  });
+
+  requestAnimationFrame(tick);
+}
 
 start();

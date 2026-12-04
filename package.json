@@ -1,7 +1,7 @@
 {
   "name": "mi-anim",
-  "version": "0.1.0",
-  "description": "A fast cutout animation studio: puppets, voices, lip sync",
+  "version": "0.2.0",
+  "description": "A 2D cutout animation app",
   "main": "electron/main.js",
   "license": "MIT",
   "scripts": {

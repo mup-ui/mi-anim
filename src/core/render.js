@@ -1,33 +1,37 @@
 import { cameraValueAt, partValueAt, worldMatrices } from './state.js';
 
-export function drawBackground(ctx, project, bitmaps) {
+export const DEFAULT_VIEW = { zoom: 1, panX: 0, panY: 0 };
+
+export function totalTransform(scene, f, view = DEFAULT_VIEW) {
+  const cx = cameraValueAt(scene.camera, 'x', f) + view.panX;
+  const cy = cameraValueAt(scene.camera, 'y', f) + view.panY;
+  const zoom = cameraValueAt(scene.camera, 'zoom', f) * view.zoom;
+  return { cx, cy, zoom };
+}
+
+export function drawBackground(ctx, scene, bitmaps) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = project.bg.color;
-  ctx.fillRect(0, 0, project.stageW, project.stageH);
-  if (project.bg.image) {
-    const bmp = bitmaps.get(project.bg.image);
+  ctx.fillStyle = scene.bg.color;
+  ctx.fillRect(0, 0, scene.stageW || 1280, scene.stageH || 720);
+  if (scene.bg.image) {
+    const bmp = bitmaps.get(scene.bg.image);
     if (bmp) {
-      const scale = project.bg.mode === 'cover'
-        ? Math.max(project.stageW / bmp.width, project.stageH / bmp.height)
-        : Math.min(project.stageW / bmp.width, project.stageH / bmp.height);
+      const W = scene.stageW || 1280, H = scene.stageH || 720;
+      const scale = scene.bg.mode === 'cover'
+        ? Math.max(W / bmp.width, H / bmp.height)
+        : Math.min(W / bmp.width, H / bmp.height);
       const w = bmp.width * scale, h = bmp.height * scale;
-      ctx.drawImage(bmp, (project.stageW - w) / 2, (project.stageH - h) / 2, w, h);
+      ctx.drawImage(bmp, (W - w) / 2, (H - h) / 2, w, h);
     }
   }
 }
 
-export function camTransform(project, f) {
-  const cx = cameraValueAt(project.camera, 'x', f);
-  const cy = cameraValueAt(project.camera, 'y', f);
-  const zoom = cameraValueAt(project.camera, 'zoom', f);
-  return { cx, cy, zoom };
-}
-
-export function drawParts(ctx, project, f, bitmaps) {
-  const { cx, cy, zoom } = camTransform(project, f);
-  const worlds = worldMatrices(project.parts, f);
-  for (const p of project.parts) {
-    if (!p.visible || p.opacity <= 0) continue;
+export function drawParts(ctx, scene, f, bitmaps, view = DEFAULT_VIEW, forcedAlpha = null) {
+  const W = scene.stageW || 1280, H = scene.stageH || 720;
+  const { cx, cy, zoom } = totalTransform(scene, f, view);
+  const worlds = worldMatrices(scene.parts, f);
+  for (const p of scene.parts) {
+    if (!p.visible || partValueAt(p, 'opacity', f) <= 0) continue;
     const fi = Math.round(partValueAt(p, 'frame', f));
     const libId = p.images[fi] || p.images[0];
     if (!libId) continue;
@@ -36,43 +40,44 @@ export function drawParts(ctx, project, f, bitmaps) {
     const w = worlds.get(p.id);
     ctx.setTransform(
       w.a * zoom, w.b * zoom, w.c * zoom, w.d * zoom,
-      (w.e - cx) * zoom + project.stageW / 2,
-      (w.f - cy) * zoom + project.stageH / 2
+      (w.e - cx) * zoom + W / 2,
+      (w.f - cy) * zoom + H / 2
     );
-    ctx.globalAlpha = p.opacity;
+    ctx.globalAlpha = (forcedAlpha ?? 1) * partValueAt(p, 'opacity', f);
     ctx.drawImage(bmp, 0, 0);
   }
   ctx.globalAlpha = 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
-export function selectionGeom(project, f, sel, worlds) {
+export function selectionGeom(scene, lib, f, sel, worlds, view = DEFAULT_VIEW) {
   if (!sel || sel.type !== 'part') return null;
-  const p = project.parts.find(q => q.id === sel.id);
+  const p = scene.parts.find(q => q.id === sel.id);
   if (!p) return null;
-  worlds = worlds || worldMatrices(project.parts, f);
+  worlds = worlds || worldMatrices(scene.parts, f);
   const w = worlds.get(p.id);
   const libId = p.images[0];
-  const entry = libId && project.lib.images[libId];
+  const entry = libId && lib ? lib.images[libId] : null;
   if (!entry || !w) return null;
-  const { cx, cy, zoom } = camTransform(project, f);
-  const toStage = (x, y) => {
+  const W = scene.stageW || 1280, H = scene.stageH || 720;
+  const { cx, cy, zoom } = totalTransform(scene, f, view);
+  const toScreen = (x, y) => {
     const wx = w.a * x + w.c * y + w.e;
     const wy = w.b * x + w.d * y + w.f;
-    return [(wx - cx) * zoom + project.stageW / 2, (wy - cy) * zoom + project.stageH / 2];
+    return [(wx - cx) * zoom + W / 2, (wy - cy) * zoom + H / 2];
   };
-  const corners = [[0, 0], [entry.w, 0], [entry.w, entry.h], [0, entry.h]].map(([x, y]) => toStage(x, y));
-  const piv = toStage(p.pivot.x, p.pivot.y);
+  const corners = [[0, 0], [entry.w, 0], [entry.w, entry.h], [0, entry.h]].map(([x, y]) => toScreen(x, y));
+  const piv = toScreen(p.pivot.x, p.pivot.y);
   const rot = [corners[0][0] * 0.5 + corners[1][0] * 0.5, corners[0][1] * 0.5 + corners[1][1] * 0.5];
   rot[1] -= 34;
   const scale = [corners[2][0], corners[2][1]];
   return { part: p, w, corners, piv, rot, scale };
 }
 
-export function drawOverlay(ctx, project, f, sel, worlds) {
+export function drawOverlay(ctx, scene, lib, f, sel, worlds, view = DEFAULT_VIEW) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, project.stageW, project.stageH);
-  const g = selectionGeom(project, f, sel, worlds);
+  ctx.clearRect(0, 0, scene.stageW || 1280, scene.stageH || 720);
+  const g = selectionGeom(scene, lib, f, sel, worlds, view);
   if (!g) return;
   ctx.strokeStyle = '#ffd23f';
   ctx.lineWidth = 2;

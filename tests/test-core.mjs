@@ -1,5 +1,5 @@
 import { evalKeys, M, encodeWav, decodeWav, setKeyFrame } from '../src/core/util.js';
-import { makePart, newProject, worldMatrices, partValueAt, localMatrix } from '../src/core/state.js';
+import { makePart, newProject, getScene, makeScene, migrate, extractSubtree, insertSubtree, worldMatrices, partValueAt, localMatrix } from '../src/core/state.js';
 import { analyzeVisemes } from '../src/audio/lipsync.js';
 import { AUDIO_WORKLETS } from '../src/audio/worklets.js';
 import assert from 'node:assert';
@@ -26,10 +26,13 @@ assert.deepEqual(M.apply(s, 1, 1), [7, 8]);
 ok('matrix math');
 
 const proj = newProject();
+assert.equal(proj.version, 2);
+const scene = getScene(proj);
+assert.ok(scene && Array.isArray(scene.parts), 'getScene returns active scene');
 const parent = makePart({ name: 'p', x: 100, y: 50, rot: 90, pivot: { x: 0, y: 0 } });
 const child = makePart({ name: 'c', parent: parent.id, x: 10, y: 0, pivot: { x: 0, y: 0 } });
-proj.parts.push(parent, child);
-const worlds = worldMatrices(proj.parts, 0);
+scene.parts.push(parent, child);
+const worlds = worldMatrices(scene.parts, 0);
 const [wx, wy] = M.apply(worlds.get(child.id), 0, 0);
 assert.ok(Math.abs(wx - 100) < 1e-9 && Math.abs(wy - 60) < 1e-9, 'child world pos, parent rotated 90: got ' + wx + ',' + wy);
 ok('parent transform chain');
@@ -39,6 +42,40 @@ setKeyFrame(parent.keys.x, 10, 100);
 assert.equal(partValueAt(parent, 'x', 5), 50);
 assert.equal(partValueAt(parent, 'x', 20), 100);
 ok('part keyframes');
+
+const v1 = {
+  fps: 12, frames: 100, name: 'old show',
+  bg: { color: '#ffeedd', image: null, mode: 'cover' },
+  camera: { x: 10, y: 20, zoom: 2, keys: { x: [], y: [], zoom: [] } },
+  parts: [{ id: 'a', name: 'old part', keys: { x: [], y: [], rot: [], sx: [], sy: [] } }],
+  audio: [],
+  lib: { images: {}, audio: {} }
+};
+const migrated = migrate(v1);
+assert.equal(migrated.version, 2);
+assert.equal(migrated.scenes.length, 1);
+assert.equal(migrated.fps, 12);
+assert.equal(migrated.scenes[0].parts.length, 1);
+assert.equal(migrated.scenes[0].bg.color, '#ffeedd');
+assert.equal(migrated.scenes[0].camera.zoom, 2);
+assert.ok(getScene(migrated).parts[0].id === 'a');
+const round = migrate(migrated);
+assert.equal(round.scenes.length, 1, 'v2 project passes through unchanged');
+ok('v1 to v2 migration');
+
+const scene2 = makeScene('second');
+proj.scenes.push(scene2);
+proj.activeScene = 1;
+assert.equal(getScene(proj).name, 'second');
+const root = makePart({ name: 'root' });
+const kid = makePart({ name: 'kid', parent: root.id });
+getScene(proj).parts.push(root, kid);
+const snap = extractSubtree(getScene(proj).parts, root.id);
+assert.equal(snap.length, 2);
+const pasted = insertSubtree(getScene(proj), snap);
+assert.ok(pasted.id !== root.id, 'paste gets a new id');
+assert.equal(getScene(proj).parts.length, 4);
+ok('scenes + subtree copy/paste');
 
 const wav = encodeWav(new Float32Array([0, 0.5, -0.5, 1, -1]), 44100);
 const back = decodeWav(wav);
